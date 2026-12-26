@@ -1,0 +1,554 @@
+﻿using ExcelDataReader;
+using PuppeteerSharp;
+using PuppeteerSharp.Media;
+using iText.Kernel.Pdf;
+using System.Text;
+
+class Program
+{
+    static string excel = @"C:\Users\dhine\OneDrive\Desktop\Ottachattiram.xlsx";
+    static string desktop = Environment.GetFolderPath(Environment.SpecialFolder.Desktop);
+    static string logFile = Path.Combine(desktop, "PdfGenerationLog.txt");
+
+    // Excel layout: A=S.No, B=Block Name, C=School Name, D=STD1, E=STD2, F=STD3, G=STD4, H=STD5
+    // Each STD has exactly ONE column. What that column "means" (Tamil / T-Maths / T-Science /
+    // T-Sulnilayal) depends on which subject is scheduled for that STD on a given date.
+    static readonly Dictionary<int, int> stdColumnMap = new()
+    {
+        { 1, 3 }, // D
+        { 2, 4 }, // E
+        { 3, 5 }, // F
+        { 4, 6 }, // G
+        { 5, 7 }, // H
+    };
+
+    static void Log(string message)
+    {
+        string text = $"{DateTime.Now:HH:mm:ss} - {message}";
+        Console.WriteLine(text);
+        File.AppendAllText(logFile, text + Environment.NewLine);
+    }
+
+    static async Task Main()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
+        Log("Reading Excel started");
+        var rows = ReadExcelRaw();
+        Log($"Excel loaded successfully. Total rows: {rows.Count}");
+
+        await GenerateDateWisePdf(rows);
+
+        Log("All PDFs Generated Successfully \u2705");
+    }
+
+    static List<TimeTable> timetable = new()
+    {
+        new TimeTable
+        {
+            Date = new DateTime(2026, 9, 16),
+            ActiveStandards = new() { 3 },              // only STD3 actually has data
+            DisplayStandards = new() { 1, 2, 3 },        // but always show columns for 1,2,3
+            SubjectMap = new() { 
+                { 3, "Tamil" } 
+            },
+            IsTamilMedium = true
+        },
+
+        // new TimeTable
+        //{
+        //    Date = new DateTime(2026, 9, 16),
+        //    ActiveStandards = new() { 4,5 },
+        //    SubjectMap = new() {
+        //        { 4, "Tamil" },
+        //        { 5, "Tamil" }
+        //    },
+        //    IsTamilMedium = true
+        //},
+
+        //new TimeTable
+        //{
+        //    Date = new DateTime(2026, 9, 17),
+        //    ActiveStandards = new() { 1, 2, 3 },
+        //    SubjectMap = new()
+        //    {
+        //        { 1, "Tamil" },
+        //        { 2, "Tamil" },
+        //        { 3, "English" }
+        //    },
+        //    IsTamilMedium = true
+        //},
+        //new TimeTable
+        //{
+        //    Date = new DateTime(2026, 9, 21),
+        //    ActiveStandards = new() { 1, 2, 3 },
+        //    SubjectMap = new()
+        //    {
+        //        { 1, "English" },
+        //        { 2, "English" },
+        //        { 3, "T-Maths" }
+        //    },
+        //    IsTamilMedium = true
+        //},
+        //new TimeTable
+        //{
+        //    Date = new DateTime(2026, 9, 23),
+        //    ActiveStandards = new() { 1, 2, 3 },
+        //    SubjectMap = new()
+        //    {
+        //        { 1, "T-Maths" },
+        //        { 2, "T-Maths" },
+        //        { 3, "T-Science" }
+        //    },
+        //    IsTamilMedium = true
+        //},
+        //new TimeTable
+        //{
+        //    Date = new DateTime(2026, 9, 24),
+        //    ActiveStandards = new() { 1, 2, 3 },
+        //    SubjectMap = new()
+        //    {
+        //        { 1, "T-Sulnilayal" },
+        //        { 2, "T-Sulnilayal" },
+        //        { 3, "T-Sulnilayal" }
+        //    },
+        //    IsTamilMedium = true
+        //},
+    };
+
+    /*
+    =============================
+    EXCEL READING
+    =============================
+    */
+    static List<object[]> ReadExcelRaw()
+    {
+        List<object[]> rows = new();
+
+        using var stream = File.Open(excel, FileMode.Open, FileAccess.Read);
+        using var reader = ExcelReaderFactory.CreateReader(stream);
+
+        int rowIndex = 0;
+
+        while (reader.Read())
+        {
+            rowIndex++;
+
+            // Row 1 is the header row (S.NO, BLOCK NAME, SCHOOL NAME, 1, 2, 3, 4, 5) - skip it.
+            if (rowIndex == 1)
+                continue;
+
+            object[] row = new object[reader.FieldCount];
+
+            for (int i = 0; i < reader.FieldCount; i++)
+                row[i] = reader.GetValue(i);
+
+            rows.Add(row);
+        }
+
+        return rows;
+    }
+
+    /*
+    =============================
+    SUBJECT VALUE PICKER
+    =============================
+    */
+    static string GetSubjectValue(object[] row, int column)
+    {
+        if (column < 0 || column >= row.Length)
+            return null;
+
+        return row[column]?.ToString();
+    }
+
+    /*
+    =============================
+    BOX HTML
+    =============================
+    */
+    static readonly Dictionary<string, string> subjectTamilMap = new()
+    {
+        { "Tamil", "\u0BA4\u0BAE\u0BBF\u0BB4\u0BCD" },
+        { "English", "\u0B86\u0B99\u0BCD\u0B95\u0BBF\u0BB2\u0BAE\u0BCD" },
+        { "Maths", "\u0B95\u0BA3\u0BBF\u0BA4\u0BAE\u0BCD" },
+        { "Science", "\u0B85\u0BB1\u0BBF\u0BB5\u0BBF\u0BAF\u0BB2\u0BCD" },
+        { "Social", "\u0B9A\u0BAE\u0BC2\u0B95 \u0B85\u0BB1\u0BBF\u0BB5\u0BBF\u0BAF\u0BB2\u0BCD" },
+        { "Sulnilayal", "\u0B9A\u0BC2\u0BB4\u0BCD\u0BA8\u0BBF\u0BB2\u0BC8\u0BAF\u0BBF\u0BAF\u0BB2\u0BCD" }
+    };
+
+    static readonly Dictionary<string, string> subjectEnglishMap = new()
+    {
+        { "Tamil", "Tamil" },
+        { "English", "English" },
+        { "Maths", "Maths" },
+        { "Science", "Science" },
+        { "Social", "Social Science" },
+        { "Sulnilayal", "Ecology" }
+    };
+
+    // subjects/counts/isActive are all the SAME length, one entry per DisplayStandard column.
+    // isActive[i] == false means: show the "N.subject" label but leave the value box blank.
+    static string GenerateBox(
+        string serialNo,
+        string block,
+        string schoolName,
+        List<int> displayStds,
+        List<string> subjects,
+        List<string> counts,
+        List<bool> isActive,
+        bool tamilMedium)
+    {
+        // Skip the whole box only if every ACTIVE column has no real value.
+        bool anyRealValue = false;
+        for (int i = 0; i < counts.Count; i++)
+        {
+            if (isActive[i] && !string.IsNullOrWhiteSpace(counts[i]) && counts[i].Trim() != "0")
+            {
+                anyRealValue = true;
+                break;
+            }
+        }
+        if (!anyRealValue)
+            return null;
+
+        var labelMap = tamilMedium ? subjectTamilMap : subjectEnglishMap;
+
+        StringBuilder subjectHtml = new();
+        StringBuilder countHtml = new();
+
+        for (int i = 0; i < displayStds.Count; i++)
+        {
+            int std = displayStds[i];
+            string subject = subjects[i];
+            string count = counts[i];
+            bool active = isActive[i];
+
+            string finalSubjectName = subject;
+
+            foreach (var map in labelMap)
+            {
+                if (!string.IsNullOrEmpty(subject) && subject.Contains(map.Key))
+                {
+                    finalSubjectName = map.Value;
+                    break;
+                }
+            }
+
+            string label = $"{std}.{finalSubjectName}";
+            string valueText = (active && !string.IsNullOrWhiteSpace(count) && count.Trim() != "0")
+                ? count
+                : "";
+
+            subjectHtml.Append($"<div class='sub-name'>{label}</div>");
+            countHtml.Append($"<div>{valueText}</div>");
+        }
+
+        return $@"
+<div class='box'>
+    <div class='box-row-1'>{block.ToUpper() ?? string.Empty}</div>
+    <div class='box-row-2'>{serialNo}. {schoolName}</div>
+    <div class='box-row-3'>
+        {subjectHtml}
+    </div>
+    <div class='box-row-4'>
+        {countHtml}
+    </div>
+</div>";
+    }
+
+    static string GeneratePage(List<string> boxes)
+    {
+        StringBuilder rowsHtml = new();
+
+        for (int i = 0; i < boxes.Count; i += 3)
+        {
+            rowsHtml.Append("<div class='row'>");
+
+            foreach (var box in boxes.Skip(i).Take(3))
+                rowsHtml.Append(box);
+
+            rowsHtml.Append("</div>");
+        }
+
+        return $@"
+<div class='page'>
+    <div class='container'>
+        {rowsHtml}
+    </div>
+</div>";
+    }
+
+    /*
+    =============================
+    MAIN ENGINE
+    =============================
+    */
+    static async Task GenerateDateWisePdf(List<object[]> rows)
+    {
+        await new BrowserFetcher().DownloadAsync();
+
+        var browser = await Puppeteer.LaunchAsync(new LaunchOptions { Headless = true });
+        var page = await browser.NewPageAsync();
+
+        foreach (var day in timetable)
+        {
+            Log($"Processing Date {day.Date:dd-MM-yyyy}");
+
+            // Which columns to always show. Falls back to ActiveStandards if DisplayStandards
+            // wasn't set on this TimeTable entry, so older entries keep working unchanged.
+            List<int> displayStds = (day.DisplayStandards != null && day.DisplayStandards.Count > 0)
+                ? day.DisplayStandards
+                : day.ActiveStandards;
+
+            // Fallback subject label for a column that isn't active: reuse whatever subject
+            // is scheduled for the active standards that day (assumes one subject per day,
+            // which matches how your timetable entries are set up).
+            string fallbackSubject = day.SubjectMap.Values.FirstOrDefault();
+
+            List<string> boxes = new();
+            List<string> pages = new();
+
+            foreach (var row in rows)
+            {
+                string serialNo = row[0]?.ToString();
+                string block = row[1]?.ToString();
+                string schoolName = row[2]?.ToString();
+
+                if (string.IsNullOrWhiteSpace(block) || string.IsNullOrWhiteSpace(schoolName))
+                    continue;
+
+                List<string> subjectList = new();
+                List<string> countList = new();
+                List<bool> activeList = new();
+
+                foreach (var std in displayStds)
+                {
+                    bool isStdActive = day.ActiveStandards.Contains(std)
+                        && day.SubjectMap.TryGetValue(std, out _);
+
+                    string subject = day.SubjectMap.TryGetValue(std, out string s) ? s : fallbackSubject;
+
+                    string count = null;
+                    if (isStdActive && stdColumnMap.TryGetValue(std, out int column))
+                        count = GetSubjectValue(row, column);
+
+                    subjectList.Add(subject);
+                    countList.Add(count);
+                    activeList.Add(isStdActive);
+                }
+
+                var box = GenerateBox(serialNo, block, schoolName, displayStds, subjectList, countList, activeList, day.IsTamilMedium);
+
+                if (box != null)
+                    boxes.Add(box);
+            }
+
+            const int boxesPerPage = 21;
+
+            for (int i = 0; i < boxes.Count; i += boxesPerPage)
+            {
+                var pageBoxes = boxes.Skip(i).Take(boxesPerPage).ToList();
+                pages.Add(GeneratePage(pageBoxes));
+            }
+
+            await SaveDatePdf(page, pages, day.Date);
+        }
+
+        await browser.CloseAsync();
+    }
+
+    /*
+    =============================
+    SAVE PDF PAGE-BY-PAGE
+    =============================
+    */
+    static async Task SaveDatePdf(IPage page, List<string> allPages, DateTime date)
+    {
+        string finalFile = Path.Combine(desktop, $"{date:dd-MM-yyyy}.pdf");
+        string tempFolder = Path.Combine(desktop, "temp_pages");
+
+        Directory.CreateDirectory(tempFolder);
+
+        PdfDocument finalPdf = new(new PdfWriter(finalFile));
+
+        int pageIndex = 1;
+
+        foreach (var singlePage in allPages)
+        {
+            string html = BuildHtml(singlePage);
+            await page.SetContentAsync(html);
+
+            string tempPdf = Path.Combine(tempFolder, $"temp_{pageIndex}.pdf");
+
+            await page.PdfAsync(tempPdf, new PdfOptions
+            {
+                Format = PaperFormat.A4,
+                PrintBackground = true,
+                PreferCSSPageSize = true,
+                MarginOptions = new MarginOptions
+                {
+                    Top = "0mm",
+                    Bottom = "0mm",
+                    Left = "0mm",
+                    Right = "0mm"
+                }
+            });
+
+            AppendPdf(tempPdf, finalPdf);
+            File.Delete(tempPdf);
+
+            Log($"Page {pageIndex} appended");
+            pageIndex++;
+        }
+
+        finalPdf.Close();
+        Log($"Saved {finalFile}");
+    }
+
+    static void AppendPdf(string sourcePdf, PdfDocument destinationPdf)
+    {
+        using PdfDocument source = new(new PdfReader(sourcePdf));
+        source.CopyPagesTo(1, source.GetNumberOfPages(), destinationPdf);
+    }
+
+    /*
+    =============================
+    HTML TEMPLATE
+    =============================
+    */
+    static string BuildHtml(string pageHtml)
+    {
+        return $@"
+<html>
+<head>
+<link href='https://fonts.googleapis.com/css2?family=Noto+Sans+Tamil&display=swap' rel='stylesheet'>
+<style>
+    * {{
+        box-sizing: border-box;
+    }}
+
+    html, body {{
+        margin: 0;
+        padding: 0;
+    }}
+
+    .page {{
+        width: 210mm;
+        height: 297mm;
+        page-break-after: always;
+    }}
+
+    .container {{
+        width: 100%;
+        height: 100%;
+        padding: 55px 25px 25px 32px;
+    }}
+
+    .row {{
+        width: 100%;
+        display: flex;
+        justify-content: flex-start;
+        align-items: center;
+        gap: 10px 30px;
+        padding: 10px;
+    }}
+
+    .box {{
+        width: 100%;
+        height: 124px;
+        max-width: 220px;
+        min-width: 220px;
+        border: 1px solid black;
+    }}
+
+    .box-row-1 {{
+        width: 100%;
+        font-size: 18px;
+        text-align: center;
+        border: 1px solid black;
+        height: 24px;
+        font-family: 'Arial Black', Arial, sans-serif;
+        font-weight: 900;
+        display:flex;
+        justify-content:center;
+        align-items:center;
+    }}
+
+    .box-row-2 {{
+        width: 100%;
+        font-size: 12px;
+        text-align: center;
+        border: 1px solid black;
+        padding: 5px;
+        height: 44.5px;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        font-family: 'Arial', sans-serif;
+    }}
+
+    .box-row-3 {{
+        width: 100%;
+        height: 30px;
+        display: flex;
+    }}
+
+    .box-row-3 div {{
+        width: 100%;
+        border: 1px solid black;
+        text-align: center;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+    }}
+
+    .box-row-4 {{
+        width: 100%;
+        height: 24px;
+        display: flex;
+    }}
+
+    .box-row-4 div {{
+        width: 100%;
+        border: 1px solid black;
+        text-align: center;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        font-family: Arial, sans-serif;
+        font-weight: bold;
+        font-size: 22px;
+    }}
+    .sub-name {{
+        font-size: 15px;
+        font-weight: bold;
+        font-family: ""Anek Tamil"", sans-serif;
+    }}
+    .row:nth-child(2) {{margin-top:0px;}}
+    .row:nth-child(3) {{margin-top:-5px;}}
+    .row:nth-child(4) {{margin-top:-3px;}}
+    .row:nth-child(5) {{margin-top:2px;}}
+    .row:nth-child(6) {{margin-top:0px;}}
+    .row:nth-child(7) {{margin-top:2px;}}
+</style>
+</head>
+<body>
+{pageHtml}
+</body>
+</html>";
+    }
+}
+
+class TimeTable
+{
+    public DateTime Date { get; set; }
+    public List<int> ActiveStandards { get; set; }
+
+    // Optional: which standard columns to ALWAYS render for this date (blank if not active).
+    // If left null/empty, falls back to ActiveStandards (old behavior - only active columns shown).
+    public List<int> DisplayStandards { get; set; }
+
+    public Dictionary<int, string> SubjectMap { get; set; }
+    public bool IsTamilMedium { get; set; } = false;
+}
